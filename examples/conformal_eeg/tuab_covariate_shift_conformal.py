@@ -19,6 +19,14 @@ Multi-seed usage (recommended for papers):
 Notes:
 - CovariateLabel requires access to test embeddings to estimate density ratios.
 - Test embeddings are recomputed each seed since the model changes.
+
+Data: TUAB v3.0.0 (TUH Abnormal EEG) from the Temple University EEG Corpus,
+https://isip.piconepress.com/projects/nedc/html/tuh_eeg/ (free, registration
+required). Pass its edf/ folder (with train/ and eval/) as --root. The full
+run trains on CPU or GPU (--device); --quick-test caps the data at 2000
+samples and 2 epochs for a check that finishes in minutes.
+--model tfm skips training and needs the released TFM-Tokenizer checkpoints
+(--tokenizer-weights and --weights-dir).
 """
 
 from __future__ import annotations
@@ -55,6 +63,7 @@ from pyhealth.calib.utils import extract_embeddings
 from pyhealth.datasets import TUABDataset, get_dataloader, split_by_patient_conformal_tuh, split_by_sample_conformal_tuh, split_by_sample_conformal
 from pyhealth.models import ContraWR, TFMTokenizer
 from pyhealth.tasks import EEGAbnormalTUAB
+from pyhealth.metrics import multiclass_metrics_fn
 from pyhealth.trainer import Trainer, get_metrics_fn
 
 
@@ -129,13 +138,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--weights-dir",
         type=str,
-        default="weightfiles/TFM_Tokenizer_multiple_finetuned_on_TUAB",
-        help="Root folder of fine-tuned TFM classifier checkpoints (only with --model tfm).",
+        default="/shared/eng/conformal_eeg",
+        help="Root folder of TFM classifier checkpoints (only with --model tfm). "
+             "If the directory contains tfm_encoder_best_model_tuab.pth directly, "
+             "that single checkpoint is used for all seeds (PI TUAB setup). "
+             "Otherwise expects per-seed subdirs {base}_1..N/best_model.pth.",
     )
     parser.add_argument(
         "--tokenizer-weights",
         type=str,
-        default="weightfiles/tfm_tokenizer_last.pth",
+        default="/shared/eng/conformal_eeg/tfm_tokenizer_tuab.pth",
         help="Path to the pre-trained TFM tokenizer weights (only with --model tfm).",
     )
     parser.add_argument(
@@ -158,9 +170,19 @@ def _do_split(dataset, ratios, seed, split_type):
 
 
 def _load_tfm_weights(model, args, run_idx: int) -> None:
-    """Load pre-trained tokenizer + fine-tuned classifier for run_idx (0-based)."""
-    base = os.path.basename(args.weights_dir)
-    classifier_path = os.path.join(args.weights_dir, f"{base}_{run_idx + 1}", "best_model.pth")
+    """Load pre-trained tokenizer + fine-tuned classifier for run_idx (0-based).
+
+    Supports two layouts:
+      - Single classifier (PI TUAB setup): weights_dir/tfm_encoder_best_model_tuab.pth
+        Used for all seeds — only the data split varies across runs.
+      - Per-seed subdirs: weights_dir/{base}_{run_idx+1}/best_model.pth
+    """
+    single = os.path.join(args.weights_dir, "tfm_encoder_best_model_tuab.pth")
+    if os.path.isfile(single):
+        classifier_path = single
+    else:
+        base = os.path.basename(args.weights_dir)
+        classifier_path = os.path.join(args.weights_dir, f"{base}_{run_idx + 1}", "best_model.pth")
     print(f"  Loading TFM weights (run {run_idx + 1}): {classifier_path}")
     model.load_pretrained_weights(
         tokenizer_checkpoint_path=args.tokenizer_weights,
@@ -249,9 +271,9 @@ def _run_one_seed(
         y_true, y_prob, _, extra = Trainer(model=cov_predictor).inference(
             test_loader, additional_outputs=["y_predset"]
         )
-        conf_metrics = get_metrics_fn("multiclass")(
+        conf_metrics = multiclass_metrics_fn(
             y_true, y_prob,
-            metrics=["accuracy", "miscoverage_ps"],
+            metrics=["accuracy", "miscoverage_mean_ps"],
             y_predset=extra["y_predset"],
         )
 
@@ -259,11 +281,7 @@ def _run_one_seed(
         predset_t = torch.tensor(predset) if isinstance(predset, np.ndarray) else predset
         avg_set_size = predset_t.float().sum(dim=1).mean().item()
 
-        miscoverage = conf_metrics["miscoverage_ps"]
-        if isinstance(miscoverage, np.ndarray):
-            miscoverage = float(miscoverage.item() if miscoverage.size == 1 else miscoverage.mean())
-        else:
-            miscoverage = float(miscoverage)
+        miscoverage = float(conf_metrics["miscoverage_mean_ps"])
 
         results[alpha] = {
             "accuracy":             float(base_metrics["accuracy"]),
@@ -299,7 +317,7 @@ def _print_multi_seed_summary(
     n_runs = len(all_metrics)
 
     print("\n" + "=" * 80)
-    print("Per-run CovariateLabel results (fixed test set = TUH eval partition)")
+    print(f"Per-run results — alpha={alpha} (CovariateLabel, fixed test set = TUH eval partition)")
     print("=" * 80)
     print(f"  {'Run':<4} {'Seed':<6} {'Accuracy':<10} {'ROC-AUC':<10} {'F1':<8} "
           f"{'Coverage':<10} {'Miscoverage':<12} {'Avg set size':<12}")
@@ -311,7 +329,8 @@ def _print_multi_seed_summary(
               f"{m['miscoverage']:<12.4f} {m['avg_set_size']:<12.2f}")
 
     print("\n" + "=" * 80)
-    print(f"CovariateLabel summary (mean \u00b1 std over {n_runs} runs, fixed test set)")
+    print(f"Summary — alpha={alpha} (mean \u00b1 std over {n_runs} runs, fixed test set)")
+    print("  Method: CovariateLabel")
     print("=" * 80)
     print(f"  Accuracy:              {accs.mean():.4f} \u00b1 {accs.std():.4f}")
     print(f"  ROC-AUC:               {roc_aucs.mean():.4f} \u00b1 {roc_aucs.std():.4f}")
@@ -350,7 +369,7 @@ def _main(args: argparse.Namespace) -> None:
     print("STEP 1: Load TUAB + build task dataset (shared across all seeds)")
     print("=" * 80)
     dataset = TUABDataset(root=str(root), subset=args.subset, dev=args.quick_test)
-    sample_dataset = dataset.set_task(EEGAbnormalTUAB())
+    sample_dataset = dataset.set_task(EEGAbnormalTUAB(normalization="95th_percentile"), num_workers=16)
     if args.quick_test and len(sample_dataset) > quick_test_max_samples:
         sample_dataset = sample_dataset.subset(range(quick_test_max_samples))
         print(f"Capped to {quick_test_max_samples} samples for quick-test.")

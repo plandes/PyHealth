@@ -14,21 +14,34 @@ class Event:
 
     Attributes:
         event_type (str): Type of the clinical event (e.g., 'medication', 'diagnosis')
-        timestamp (datetime): When the event occurred
+        timestamp (Optional[datetime]): When the event occurred, or ``None`` if
+            the event has no time (e.g. rows of a demographics table such as
+            MIMIC's ``patients``)
         attr_dict (Mapping[str, any]): Dictionary containing event-specific attributes
+
+    Examples:
+        >>> from datetime import datetime
+        >>> from pyhealth.data import Event
+        >>> event = Event("admissions", timestamp=datetime(2164, 10, 23), hadm_id="1")
+        >>> event.hadm_id
+        '1'
+        >>> Event("patients", gender="F").timestamp is None
+        True
     """
 
     event_type: str
-    timestamp: datetime
+    timestamp: datetime | None
     attr_dict: Mapping[str, any] = field(default_factory=dict)
 
-    def __init__(self, event_type: str, timestamp: datetime = None, **kwargs):
+    def __init__(
+        self, event_type: str, timestamp: datetime | None = None, **kwargs
+    ):
         """Initialize an Event instance.
 
         Args:
             event_type (str): Type of the clinical event
-            timestamp (datetime, optional): When the event occurred.
-                If not provided, current time will be used.
+            timestamp (datetime, optional): When the event occurred. Defaults to
+                ``None``, meaning the event has no time.
             **kwargs: Additional attributes to store in attr_dict
         """
         # Create a mutable copy of kwargs to manipulate
@@ -39,10 +52,6 @@ class Event:
             existing_attr_dict = attr_dict.pop("attr_dict")
             # Merge with remaining kwargs, with kwargs taking precedence
             attr_dict = {**existing_attr_dict, **attr_dict}
-
-        # Set timestamp to current time if not provided
-        if timestamp is None:
-            timestamp = datetime.now()
 
         # Use object.__setattr__ since the dataclass is frozen
         object.__setattr__(self, "event_type", event_type)
@@ -107,20 +116,51 @@ class Event:
         Raises:
             AttributeError: If the attribute does not exist.
         """
-        if key == "timestamp" or key == "event_type":
-            return getattr(self, key)
-        if key in self.attr_dict:
-            return self.attr_dict[key]
+        # Only called when normal lookup fails. copy and pickle build the object
+        # without __init__ and probe for dunder methods before attr_dict exists,
+        # so never touch self.attr_dict here (it would recurse forever).
+        if key.startswith("__") and key.endswith("__"):
+            raise AttributeError(key)
+        attr_dict = self.__dict__.get("attr_dict")
+        if attr_dict is not None and key in attr_dict:
+            return attr_dict[key]
         raise AttributeError(f"'Event' object has no attribute '{key}'")
 
 
 class Patient:
     """Patient class representing a sequence of events.
 
+    Events are ordered by timestamp. Events that share a timestamp are grouped
+    by table, sorted by ``event_type``, and within a table keep the order of
+    their rows in the source file (for example all diagnoses of a MIMIC
+    admission, which carry its discharge time), using the ``_source_row``
+    column that dataset loading adds. Rows that still tie, such as the copies
+    of one row that a one-to-many ``join`` in the dataset config makes, are
+    ordered by their other columns. The order is the same on every cache
+    build.
+
     Attributes:
         patient_id (str): Unique patient identifier.
-        data_source (pl.DataFrame): DataFrame containing all events, sorted by timestamp.
+        data_source (pl.DataFrame): DataFrame containing all events, sorted by
+            timestamp. It keeps the ``_source_row`` column, which is not an
+            event attribute.
         event_type_partitions (Dict[str, pl.DataFrame]): Dictionary mapping event types to their respective DataFrame partitions.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> import polars as pl
+        >>> from pyhealth.data import Patient
+        >>> t = datetime(2020, 1, 1)
+        >>> events = pl.DataFrame({
+        ...     "patient_id": ["p1"] * 3,
+        ...     "event_type": ["diagnoses"] * 3,
+        ...     "timestamp": [t, t, t],
+        ...     "_source_row": [2, 0, 1],
+        ...     "diagnoses/code": ["c", "a", "b"],
+        ... })
+        >>> patient = Patient(patient_id="p1", data_source=events)
+        >>> [e.code for e in patient.get_events(event_type="diagnoses")]
+        ['a', 'b', 'c']
     """
 
     def __init__(self, patient_id: str, data_source: pl.DataFrame) -> None:
@@ -132,7 +172,27 @@ class Patient:
             data_source (pl.DataFrame): DataFrame containing all events.
         """
         self.patient_id = patient_id
-        self.data_source = data_source.sort("timestamp")
+        # Events that share a timestamp are ordered by table and then by their
+        # row in the source file, so the order does not depend on how the cache
+        # was built. Copies of one source row (from a one-to-many join or a
+        # hook that duplicates rows) share all three keys, so the remaining
+        # columns break those ties; no stable sort is needed. A Patient built
+        # by hand or by MIMICExtractDataset has no source-row column (caches
+        # written before it are rebuilt, not read); there the existing row
+        # order is kept, which needs a stable sort.
+        if "_source_row" in data_source.columns:
+            keys = ["timestamp", "event_type", "_source_row"]
+            rest = [
+                name
+                for name, dtype in data_source.schema.items()
+                if name not in keys and not dtype.is_nested() and dtype != pl.Object
+            ]
+            # A typical patient's few hundred events sort faster on one thread.
+            self.data_source = data_source.sort(
+                keys + rest, multithreaded=data_source.height > 2_000
+            )
+        else:
+            self.data_source = data_source.sort("timestamp", maintain_order=True)
         self.event_type_partitions = self.data_source.partition_by("event_type", maintain_order=True, as_dict=True)
 
     def _filter_by_time_range_regular(self, df: pl.DataFrame, start: Optional[datetime], end: Optional[datetime]) -> pl.DataFrame:

@@ -6,6 +6,8 @@ from .base_task import BaseTask
 class COVID19CXRClassification(BaseTask):
     """A task for classifying chest disease from chest X-ray images.
 
+    Works with :class:`~pyhealth.datasets.COVID19CXRDataset`.
+
     This task classifies chest X-ray images into different disease categories.
     It expects a single chest X-ray image per patient and returns the
     corresponding disease label.
@@ -27,7 +29,7 @@ class COVID19CXRClassification(BaseTask):
     """
 
     task_name: str = "COVID19CXRClassification"
-    input_schema: Dict[str, str] = {"image": "image"}
+    input_schema: Dict = {"image": ("image", {"mode": "RGB"})}
     output_schema: Dict[str, str] = {"disease": "multiclass"}
 
     def __call__(self, patient: Any) -> List[Dict[str, Any]]:

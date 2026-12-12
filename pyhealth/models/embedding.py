@@ -109,6 +109,7 @@ def init_embedding_with_pretrained(
 
     return loaded
 
+
 class EmbeddingModel(BaseModel):
     """
     EmbeddingModel is responsible for creating embedding layers for different types of input data.
@@ -132,9 +133,26 @@ class EmbeddingModel(BaseModel):
         Input: (..., size)
         Output: (..., embedding_dim)
 
-    - TensorProcessor: nn.Linear (size inferred from first sample)
+    - TensorProcessor: nn.Linear, sized from the first already-processed
+        sample (or the processor's ``size()``); ``process()`` is not re-run
 
     - MultiHotProcessor: nn.Linear over multi-hot vector
+
+    Examples:
+        >>> from pyhealth.datasets import create_sample_dataset
+        >>> from pyhealth.models import EmbeddingModel
+        >>> samples = [
+        ...     {"patient_id": "p0", "x": [1.0, 2.0, 3.0], "label": 0},
+        ...     {"patient_id": "p1", "x": [4.0, 5.0, 6.0], "label": 1},
+        ... ]
+        >>> dataset = create_sample_dataset(
+        ...     samples=samples,
+        ...     input_schema={"x": "tensor"},
+        ...     output_schema={"label": "binary"},
+        ... )
+        >>> model = EmbeddingModel(dataset, embedding_dim=8)
+        >>> model.embedding_layers["x"]
+        Linear(in_features=3, out_features=8, bias=True)
     """
 
     def __init__(
@@ -159,18 +177,18 @@ class EmbeddingModel(BaseModel):
                     SequenceProcessor,
                     StageNetProcessor,
                     NestedSequenceProcessor,
-                    DeepNestedSequenceProcessor
+                    DeepNestedSequenceProcessor,
                 ),
             ):
                 vocab_size = len(processor.code_vocab)
 
-                # For NestedSequenceProcessor and DeepNestedSequenceProcessor, don't use padding_idx
-                # because empty visits/groups need non-zero embeddings.
-                if isinstance(processor, (NestedSequenceProcessor, DeepNestedSequenceProcessor)):
+                if isinstance(
+                    processor, (NestedSequenceProcessor, DeepNestedSequenceProcessor)
+                ):
                     self.embedding_layers[field_name] = nn.Embedding(
                         num_embeddings=vocab_size,
                         embedding_dim=embedding_dim,
-                        padding_idx=None,
+                        padding_idx=0,
                     )
                 else:
                     self.embedding_layers[field_name] = nn.Embedding(
@@ -212,16 +230,18 @@ class EmbeddingModel(BaseModel):
                 )
 
             elif isinstance(processor, TensorProcessor):
-                # Infer size from first sample
-                sample_tensor = None
+                # Dataset samples are already processed: read the width from the
+                # first one. Never call process() again, since processors that
+                # select columns, scale or impute are not idempotent.
+                input_size = None
                 for sample in dataset:
                     if field_name in sample:
-                        sample_tensor = processor.process(sample[field_name])
+                        value = torch.as_tensor(sample[field_name])
+                        input_size = value.shape[-1] if value.dim() > 0 else 1
                         break
-                if sample_tensor is not None:
-                    input_size = (
-                        sample_tensor.shape[-1] if sample_tensor.dim() > 0 else 1
-                    )
+                if input_size is None:
+                    input_size = processor.size()
+                if input_size is not None:
                     self.embedding_layers[field_name] = nn.Linear(
                         in_features=input_size, out_features=embedding_dim
                     )
@@ -231,22 +251,29 @@ class EmbeddingModel(BaseModel):
                 self.embedding_layers[field_name] = nn.Linear(
                     in_features=num_categories, out_features=embedding_dim
                 )
-            
+
             # Smart Processor (Token-based) -> Transformers
             elif hasattr(processor, "is_token") and processor.is_token():
                 try:
                     from transformers import AutoModel
                 except ImportError:
-                    raise ImportError("Please install `transformers` to use token-based processors.")
-                
+                    raise ImportError(
+                        "Please install `transformers` to use token-based processors."
+                    )
+
                 # Load the model
-                self.embedding_layers[field_name] = AutoModel.from_pretrained(processor.tokenizer_model)
-                
+                self.embedding_layers[field_name] = AutoModel.from_pretrained(
+                    processor.tokenizer_model
+                )
+
                 # Check if we need projection
-                if self.embedding_layers[field_name].config.hidden_size != self.embedding_dim:
+                if (
+                    self.embedding_layers[field_name].config.hidden_size
+                    != self.embedding_dim
+                ):
                     self.embedding_layers[f"{field_name}_proj"] = nn.Linear(
-                        self.embedding_layers[field_name].config.hidden_size, 
-                        self.embedding_dim
+                        self.embedding_layers[field_name].config.hidden_size,
+                        self.embedding_dim,
                     )
 
             else:
@@ -255,91 +282,95 @@ class EmbeddingModel(BaseModel):
                     field_name,
                 )
 
-    def forward(self,
-                inputs: Dict[str, torch.Tensor],
-                masks: Dict[str, torch.Tensor] = None,
-                output_mask: bool = False
-                ) -> Dict[str, torch.Tensor] | tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
-        
+    def forward(
+        self,
+        inputs: Dict[str, torch.Tensor],
+        masks: Dict[str, torch.Tensor] = None,
+        output_mask: bool = False,
+    ) -> (
+        Dict[str, torch.Tensor]
+        | tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]
+    ):
+
         embedded: Dict[str, torch.Tensor] = {}
         out_masks: Dict[str, torch.Tensor] = {} if output_mask else None
-        
+
         for field_name, tensor in inputs.items():
             processor = self.dataset.input_processors.get(field_name, None)
-            
+
             if field_name not in self.embedding_layers:
                 # No embedding layer -> passthrough
                 embedded[field_name] = tensor
                 continue
-            
+
             # Check if it's a transformer model
             layer = self.embedding_layers[field_name]
-            
+
             # Check for transformers.PreTrainedModel (but without importing if possible, use class name check)
             # or check if it has 'config' attribute
-            if hasattr(layer, "config") and hasattr(layer, "forward"): 
+            if hasattr(layer, "config") and hasattr(layer, "forward"):
                 # It's likely a transformer
-                tensor = tensor.to(self.device).long() # Ensure LongTensor for IDs
-                
+                tensor = tensor.to(self.device).long()  # Ensure LongTensor for IDs
+
                 mask = None
                 if masks is not None and field_name in masks:
                     mask = masks[field_name].to(self.device)
-                
+
                 # Handle 3D input (Batch, Num_Notes, Seq_Len)
-                is_3d = (inputs[field_name].dim() == 3)
-                
+                is_3d = inputs[field_name].dim() == 3
+
                 if is_3d:
-                     b, n, l = inputs[field_name].shape
-                     tensor = tensor.view(b * n, l)
-                     if mask is not None:
-                         mask = mask.view(b * n, l)
-                
+                    b, n, l = inputs[field_name].shape
+                    tensor = tensor.view(b * n, l)
+                    if mask is not None:
+                        mask = mask.view(b * n, l)
+
                 # Forward pass through transformer
                 output = layer(input_ids=tensor, attention_mask=mask)
-                x = output.last_hidden_state # (Batch, Seq, Hidden)
-                
+                x = output.last_hidden_state  # (Batch, Seq, Hidden)
+
                 if is_3d:
-                     # If we had 3D input, we MUST pool the sequence dim (L) to get one vector per note
-                     # Resulting shape: (B, N, H)
-                     
-                     # Pool L dim -> (B*N, H) using CLS token (index 0)
-                     x = x[:, 0, :] 
-                     
-                     # Check projections
-                     if f"{field_name}_proj" in self.embedding_layers:
+                    # If we had 3D input, we MUST pool the sequence dim (L) to get one vector per note
+                    # Resulting shape: (B, N, H)
+
+                    # Pool L dim -> (B*N, H) using CLS token (index 0)
+                    x = x[:, 0, :]
+
+                    # Check projections
+                    if f"{field_name}_proj" in self.embedding_layers:
                         x = self.embedding_layers[f"{field_name}_proj"](x)
-                     
-                     x = x.view(b, n, -1)
-                
-                else: 
-                     # 2D input (Batch, Seq) -> (Batch, Seq, Hidden)
-                     # No pooling, treating as sequence of tokens (word embeddings)
-                     if f"{field_name}_proj" in self.embedding_layers:
+
+                    x = x.view(b, n, -1)
+
+                else:
+                    # 2D input (Batch, Seq) -> (Batch, Seq, Hidden)
+                    # No pooling, treating as sequence of tokens (word embeddings)
+                    if f"{field_name}_proj" in self.embedding_layers:
                         x = self.embedding_layers[f"{field_name}_proj"](x)
-                
+
                 embedded[field_name] = x
-                
-            else: 
+
+            else:
                 # Standard layers
                 tensor = tensor.to(self.device)
                 embedded[field_name] = layer(tensor)
-            
+
             if output_mask:
                 # Generate a mask for this field
                 # For transformers, we might already have a mask, or use pad token
                 if masks is not None and field_name in masks:
-                     out_masks[field_name] = masks[field_name].to(self.device)
+                    out_masks[field_name] = masks[field_name].to(self.device)
                 elif hasattr(processor, "code_vocab"):
                     pad_idx = processor.code_vocab.get("<pad>", 0)
-                    out_masks[field_name] = (tensor != pad_idx)
+                    out_masks[field_name] = tensor != pad_idx
                 else:
-                    # Default mask generation (e.g. for simple linear layers where 0 might be padding?) 
-                    # Be careful changing this behavior. 
+                    # Default mask generation (e.g. for simple linear layers where 0 might be padding?)
+                    # Be careful changing this behavior.
                     # Previous code:
                     # masks[field_name] = (tensor != pad_idx) -> where pad_idx was 0 default
                     pad_idx = 0
-                    out_masks[field_name] = (tensor != pad_idx)
-        
+                    out_masks[field_name] = tensor != pad_idx
+
         if output_mask:
             return embedded, out_masks
         else:

@@ -10,6 +10,7 @@ import torch.nn as nn
 from pyhealth.interpret.methods import GIM, IntegratedGradients
 from pyhealth.interpret.methods.ig_gim import IntegratedGradientGIM
 from pyhealth.interpret.api import Interpretable
+from pyhealth.processors import BinaryLabelProcessor
 from pyhealth.models import BaseModel
 from pyhealth.models.transformer import Attention
 
@@ -52,9 +53,11 @@ class _MockDataset:
         self.dataset_name = "dummy"
 
 
-class _BinaryProcessor:
-    def size(self) -> int:
-        return 1
+def _BinaryProcessor() -> BinaryLabelProcessor:
+    """A fitted binary label processor for the mock dataset."""
+    processor = BinaryLabelProcessor()
+    processor.fit([{"label": 0}, {"label": 1}], "label")
+    return processor
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +91,6 @@ class _ToyModel(BaseModel, Interpretable):
         super().__init__(dataset=dataset)
         self.feature_keys = ["codes"]
         self.label_keys = ["label"]
-        self.mode = "binary"
 
         self.embedding_model = _ToyEmbeddingModel(vocab_size, embedding_dim)
         self.query = nn.Linear(embedding_dim, embedding_dim, bias=False)
@@ -243,7 +245,6 @@ class _ToyModelWithMixed(_ToyModel):
         BaseModel.__init__(self, dataset=dataset)
         self.feature_keys = ["codes", "vitals"]
         self.label_keys = ["label"]
-        self.mode = "binary"
 
         self.embedding_model = _ToyMixedEmbeddingModel(vocab_size, embedding_dim)
         self.fc = nn.Linear(embedding_dim * 2, 1, bias=False)
@@ -567,7 +568,7 @@ class TestIntegratedGradientGIM(unittest.TestCase):
         self.assertEqual(attrs["codes"].shape, self.tokens.shape)
 
     def test_different_target_classes(self):
-        """Attributions for different target classes should differ."""
+        """For binary (single logit), target_class_idx is a no-op."""
         model = _ToyModel()
         ig_gim = IntegratedGradientGIM(model, temperature=1.0, steps=10)
 
@@ -578,9 +579,10 @@ class TestIntegratedGradientGIM(unittest.TestCase):
             codes=self.tokens, label=self.labels, target_class_idx=1,
         )["codes"]
 
-        self.assertFalse(
+        # Single-logit binary: target_class_idx is a no-op, both should match
+        self.assertTrue(
             torch.allclose(attrs_0, attrs_1),
-            "Different target classes should give different attributions",
+            "Single-logit binary: target_class_idx is a no-op",
         )
 
     # ----- Temporal tuple inputs -----
@@ -669,7 +671,6 @@ class _ToyModelNoAttention(BaseModel, Interpretable):
         super().__init__(dataset=dataset)
         self.feature_keys = ["codes"]
         self.label_keys = ["label"]
-        self.mode = "binary"
 
         self.embedding_model = _ToyEmbeddingModel(vocab_size, embedding_dim)
         self.fc = nn.Linear(embedding_dim, 1, bias=False)

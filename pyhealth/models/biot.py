@@ -129,6 +129,18 @@ class PositionalEncoding(nn.Module):
 
 
 class BIOTEncoder(nn.Module):
+    """Encoder for multichannel biosignals.
+
+    Examples:
+        >>> _ = _get_linear_attention_transformer()
+        >>> encoder = BIOTEncoder(
+        ...     emb_size=128, heads=8, depth=2, n_channels=18
+        ... )
+        >>> signal = torch.randn(2, 18, 2000)
+        >>> encoder(signal).shape
+        torch.Size([2, 128])
+    """
+
     def __init__(
         self,
         emb_size=256,
@@ -158,7 +170,7 @@ class BIOTEncoder(nn.Module):
         self.positional_encoding = PositionalEncoding(emb_size)
 
         # channel token, N_channels >= your actual channels
-        self.channel_tokens = nn.Embedding(n_channels, 256)
+        self.channel_tokens = nn.Embedding(n_channels, emb_size)
         self.index = nn.Parameter(
             torch.LongTensor(range(n_channels)), requires_grad=False
         )
@@ -243,8 +255,7 @@ class BIOT(BaseModel):
         depth: number of transformer encoder layers. Default is 4.
         n_fft: number of frequency bins used in the STFT transform. Default is 200.
         hop_length: hop length for the STFT transform. Default is 100.
-        n_classes: number of output classes for classification tasks (only used for BIOTClassifier).
-        n_channels: number of channels in the biosignal data. Default is 18. 
+        n_channels: number of channels in the biosignal data. Default is 18.
             This includes the 16 channels of the TUEV dataset and 2 additional channels for Sleep dataset.
     Examples:
         >>> from pyhealth.datasets import TUEVDataset
@@ -257,7 +268,6 @@ class BIOT(BaseModel):
         >>>             depth=4,
         >>>             n_fft=200,
         >>>             hop_length=100,
-        >>>             n_classes=6,
         >>>             n_channels=18,
         >>>             )
         >>> model.load_pretrained_weights("pretrained-models/EEG-six-datasets-18-channels.ckpt")
@@ -266,24 +276,24 @@ class BIOT(BaseModel):
         >>> output = model(torch.randn(8, 18, TIME_STEPS))  # (batch, channels, time)
     """
     
-    def __init__(self, 
+    def __init__(self,
                  dataset: SampleDataset,
                  emb_size: int = 256,
                  heads: int = 8,
                  depth: int = 4,
                  n_fft: int = 200,
                  hop_length: int = 100,
-                 n_classes: int = 6,
                  n_channels: int = 18,
                  **kwargs):
         super().__init__(dataset=dataset)
         _get_linear_attention_transformer()
-        self.biot = BIOTClassifier(emb_size=emb_size, 
-                                   heads=heads, 
-                                   depth=depth, 
-                                   n_classes=n_classes, 
-                                   n_channels=n_channels, 
-                                   n_fft=n_fft, 
+        output_size = self.label_processor.output_size()
+        self.biot = BIOTClassifier(emb_size=emb_size,
+                                   heads=heads,
+                                   depth=depth,
+                                   n_classes=output_size,
+                                   n_channels=n_channels,
+                                   n_fft=n_fft,
                                    hop_length=hop_length)
     
     def load_pretrained_weights(self, checkpoint_path: str, strict: bool = False, map_location: str = None):
@@ -326,9 +336,9 @@ class BIOT(BaseModel):
         label_key = self.label_keys[0]
         y_true = kwargs[label_key].to(self.device)
         
-        loss_fn = self.get_loss_function()
+        loss_fn = self.label_processor.loss
         loss = loss_fn(logits, y_true)
-        y_prob = self.prepare_y_prob(logits)
+        y_prob = self.label_processor.activation(logits)
         
         results = {
             "loss": loss,

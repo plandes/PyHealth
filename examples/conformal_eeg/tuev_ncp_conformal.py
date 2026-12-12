@@ -15,6 +15,18 @@ Example (from repo root):
   python examples/conformal_eeg/tuev_ncp_conformal.py --root /srv/local/data/TUH/tuh_eeg_events/v2.0.0/edf
   python examples/conformal_eeg/tuev_ncp_conformal.py --quick-test --log-file quicktest_ncp.log
   python examples/conformal_eeg/tuev_ncp_conformal.py --alpha 0.1 --n-seeds 5 --split-seed 0 --log-file ncp_seeds5.log
+
+Note: NeighborhoodLabel.calibrate() excludes each calibration point from
+its own k-nearest-neighbor set during the alpha_tilde search, to avoid a
+calibration point's own score leaking into its own threshold.
+
+Data: TUEV v2.0.x (TUH EEG Events) from the Temple University EEG Corpus,
+https://isip.piconepress.com/projects/nedc/html/tuh_eeg/ (free, registration
+required). Pass its edf/ folder (with train/ and eval/) as --root. The full
+run trains on CPU or GPU (--device); --quick-test caps the data at 2000
+samples and 2 epochs for a check that finishes in minutes.
+--model tfm skips training and needs the released TFM-Tokenizer checkpoints
+(--tokenizer-weights and --weights-dir).
 """
 
 from __future__ import annotations
@@ -51,6 +63,7 @@ from pyhealth.calib.utils import extract_embeddings
 from pyhealth.datasets import TUEVDataset, get_dataloader, split_by_patient_conformal_tuh, split_by_sample_conformal_tuh, split_by_sample_conformal
 from pyhealth.models import ContraWR, TFMTokenizer
 from pyhealth.tasks import EEGEventsTUEV
+from pyhealth.metrics import multiclass_metrics_fn
 from pyhealth.trainer import Trainer, get_metrics_fn
 
 
@@ -256,18 +269,14 @@ def _run_one_ncp(
         y_true, y_prob, _, extra = Trainer(model=ncp_predictor).inference(
             test_loader, additional_outputs=["y_predset"]
         )
-        ncp_metrics = get_metrics_fn("multiclass")(
-            y_true, y_prob, metrics=["accuracy", "miscoverage_ps"], y_predset=extra["y_predset"]
+        ncp_metrics = multiclass_metrics_fn(
+            y_true, y_prob, metrics=["accuracy", "miscoverage_mean_ps"], y_predset=extra["y_predset"]
         )
         predset = extra["y_predset"]
         predset_t = torch.tensor(predset) if isinstance(predset, np.ndarray) else predset
         avg_set_size = predset_t.float().sum(dim=1).mean().item()
 
-        miscoverage = ncp_metrics["miscoverage_ps"]
-        if isinstance(miscoverage, np.ndarray):
-            miscoverage = float(miscoverage.item() if miscoverage.size == 1 else miscoverage.mean())
-        else:
-            miscoverage = float(miscoverage)
+        miscoverage = float(ncp_metrics["miscoverage_mean_ps"])
 
         results[alpha] = {
             "accuracy":    float(base_metrics["accuracy"]),
@@ -319,7 +328,7 @@ def _run(args: argparse.Namespace) -> None:
     print("STEP 1: Load TUEV + build task dataset")
     print("=" * 80)
     dataset = TUEVDataset(root=str(root), subset=args.subset, dev=args.quick_test)
-    sample_dataset = dataset.set_task(EEGEventsTUEV())
+    sample_dataset = dataset.set_task(EEGEventsTUEV(normalization="95th_percentile"), num_workers=16)
     if args.quick_test and len(sample_dataset) > quick_test_max_samples:
         sample_dataset = sample_dataset.subset(range(quick_test_max_samples))
         print(f"Capped to {quick_test_max_samples} samples for quick-test.")
@@ -409,7 +418,10 @@ def _run(args: argparse.Namespace) -> None:
         set_sizes  = np.array([m["avg_set_size"] for m in mlist])
 
         if not use_multi_seed:
-            print(f"\nNCP Results (alpha={alpha}):")
+            print("\n" + "=" * 80)
+            print(f"Summary — alpha={alpha} (single run, fixed test set)")
+            print("  Method: NeighborhoodLabel")
+            print("=" * 80)
             print(f"  Accuracy:              {accs[0]:.4f}")
             print(f"  F1 (weighted):         {f1s[0]:.4f}")
             print(f"  Empirical coverage:    {coverages[0]:.4f}")
@@ -419,7 +431,7 @@ def _run(args: argparse.Namespace) -> None:
             print(f"  k_neighbors: {args.k_neighbors}, lambda_L: {args.lambda_L}")
         else:
             print("\n" + "=" * 80)
-            print(f"Per-run NCP results — alpha={alpha} (target coverage={1-alpha:.0%})")
+            print(f"Per-run results — alpha={alpha} (NeighborhoodLabel, fixed test set = TUH eval partition)")
             print("=" * 80)
             print(f"  {'Run':<4} {'Seed':<6} {'Accuracy':<10} {'F1-Wt':<10} "
                   f"{'Coverage':<10} {'Miscoverage':<12} {'Avg set size':<12}")
@@ -429,13 +441,14 @@ def _run(args: argparse.Namespace) -> None:
                       f"{coverages[i]:<10.4f} {miscovs[i]:<12.4f} {set_sizes[i]:<12.2f}")
 
             print("\n" + "=" * 80)
-            print(f"NCP summary — alpha={alpha} (mean ± std over {n_runs} runs, fixed test set)")
+            print(f"Summary — alpha={alpha} (mean \u00b1 std over {n_runs} runs, fixed test set)")
+            print("  Method: NeighborhoodLabel")
             print("=" * 80)
-            print(f"  Accuracy:              {accs.mean():.4f} ± {accs.std():.4f}")
-            print(f"  F1 (weighted):         {f1s.mean():.4f} ± {f1s.std():.4f}")
-            print(f"  Empirical coverage:    {coverages.mean():.4f} ± {coverages.std():.4f}")
-            print(f"  Empirical miscoverage: {miscovs.mean():.4f} ± {miscovs.std():.4f}")
-            print(f"  Average set size:      {set_sizes.mean():.2f} ± {set_sizes.std():.2f}")
+            print(f"  Accuracy:              {accs.mean():.4f} \u00b1 {accs.std():.4f}")
+            print(f"  F1 (weighted):         {f1s.mean():.4f} \u00b1 {f1s.std():.4f}")
+            print(f"  Empirical coverage:    {coverages.mean():.4f} \u00b1 {coverages.std():.4f}")
+            print(f"  Empirical miscoverage: {miscovs.mean():.4f} \u00b1 {miscovs.std():.4f}")
+            print(f"  Average set size:      {set_sizes.mean():.2f} \u00b1 {set_sizes.std():.2f}")
             print(f"  Target coverage:       {1 - alpha:.0%} (alpha={alpha})")
             print(f"  k_neighbors: {args.k_neighbors}, lambda_L: {args.lambda_L}")
             print(f"  Test set size:         {n_test} (fixed across runs)")

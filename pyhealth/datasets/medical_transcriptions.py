@@ -11,8 +11,12 @@ logger = logging.getLogger(__name__)
 class MedicalTranscriptionsDataset(BaseDataset):
     """Medical transcription data scraped from mtsamples.com.
 
-    Dataset is available at:
-    https://www.kaggle.com/datasets/tboyle10/medicaltranscriptions
+    Getting the data:
+        - Source: https://www.kaggle.com/datasets/tboyle10/medicaltranscriptions
+        - Access: open; needs a free Kaggle account.
+        - Download: ``kaggle datasets download -d tboyle10/medicaltranscriptions``,
+          then unzip.
+        - ``root``: the folder holding ``mtsamples.csv``.
 
     Args:
         root: Root directory of the raw data.
@@ -39,6 +43,9 @@ class MedicalTranscriptionsDataset(BaseDataset):
         root: str,
         dataset_name: Optional[str] = None,
         config_path: Optional[str] = None,
+        cache_dir=None,
+        num_workers: int = 1,
+        dev: bool = False,
     ) -> None:
         if config_path is None:
             logger.info("No config path provided, using default config")
@@ -51,6 +58,9 @@ class MedicalTranscriptionsDataset(BaseDataset):
             tables=default_tables,
             dataset_name=dataset_name or "medical_transcriptions",
             config_path=config_path,
+            cache_dir=cache_dir,
+            num_workers=num_workers,
+            dev=dev,
         )
         return
 

@@ -714,10 +714,16 @@ def load_embedding_weights(source_model, target_model):
 
 class TFMTokenizer(BaseModel):
     """TFM-Tokenizer model.
-    
+
     This model uses VQ-VAE with transformers to tokenize EEG signals. It can
     extract discrete tokens and continuous embeddings for downstream tasks.
-    
+
+    Paper:
+        Pradeepkumar, Jathurshan, Xihao Piao, Zheng Chen, and Jimeng Sun.
+        "Tokenizing Single-Channel EEG with Time-Frequency Motif Learning."
+        ICLR 2026. https://arxiv.org/abs/2502.16060
+        Code: https://github.com/Jathurshan0330/TFM-Tokenizer
+
     The model expects two inputs:
         - STFT spectrogram: shape (batch, n_freq, n_time)
         - Raw temporal signal: shape (batch, n_samples)
@@ -778,7 +784,7 @@ class TFMTokenizer(BaseModel):
         )
 
         if use_classifier:
-            output_size = self.get_output_size()
+            output_size = self.label_processor.output_size()
             self.classifier = TFM_TOKEN_Classifier(
                 emb_size=emb_size,
                 code_book_size=code_book_size,
@@ -829,10 +835,10 @@ class TFMTokenizer(BaseModel):
 
             # Reshape tokens to (B, C, T) for multi-channel classifier
             logits = self.classifier(tokens_reshaped, num_ch=C)
-            loss_fn = self.get_loss_function()
+            loss_fn = self.label_processor.loss
             cls_loss = loss_fn(logits, y_true)
             total_loss = recon_loss + vq_loss + cls_loss
-            y_prob = self.prepare_y_prob(logits)
+            y_prob = self.label_processor.activation(logits)
 
             results.update(
                 {

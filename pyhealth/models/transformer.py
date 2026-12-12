@@ -51,10 +51,12 @@ class Attention(nn.Module):
 
         scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(query.size(-1))
         if mask is not None:
-            scores = scores.masked_fill(mask == 0, -1e9)
+            # Use -inf so softmax produces exact zeros on padded positions,
+            # avoiding a second masked_fill after softmax (saves one full
+            # [B, H, S, S] boolean allocation and an extra copy).
+            pad_mask = (mask == 0)
+            scores = scores.masked_fill(pad_mask, -1e9)
         p_attn = self.softmax(scores)
-        if mask is not None:
-            p_attn = p_attn.masked_fill(mask == 0, 0)
         if dropout is not None:
             p_attn = dropout(p_attn)
 
@@ -115,7 +117,7 @@ class MultiHeadedAttention(nn.Module):
     def save_attn_grad(self, attn_grad: torch.Tensor) -> None:
         """Hook callback that stores attention gradients."""
 
-        self.attn_gradients = attn_grad
+        self.attn_gradients = attn_grad.detach()
 
     def forward(
         self,
@@ -151,9 +153,15 @@ class MultiHeadedAttention(nn.Module):
             mask = mask.unsqueeze(1)
         x, attn = self.attention(query, key, value, mask=mask, dropout=self.dropout)
 
-        self.attn_map = attn  # save the attention map
         if register_hook:
+            # Only store attn_map and hook during interpretability passes.
+            # Using .detach() gives an independent copy whose storage
+            # is NOT shared with the live graph, so the graph can be freed
+            # normally after .backward() without leaking GPU memory.
+            self.attn_map = attn.detach()
             attn.register_hook(self.save_attn_grad)
+        else:
+            self.attn_map = None
         # 3) "Concat" using a view and apply a final linear.
         x = x.transpose(1, 2).contiguous().view(batch_size, -1, self.h * self.d_k)
   
@@ -368,19 +376,20 @@ class Transformer(BaseModel, CheferInterpretable):
         heads: int = 1,
         dropout: float = 0.5,
         num_layers: int = 1,
+        max_seq_len: int = 1024,
     ):
         super().__init__(dataset=dataset)
         self.embedding_dim = embedding_dim
         self.heads = heads
         self.dropout = dropout
         self.num_layers = num_layers
+        self.max_seq_len = max_seq_len
         self._attention_hooks_enabled = False
 
         assert (
             len(self.label_keys) == 1
         ), "Only one label key is supported if Transformer is initialized"
         self.label_key = self.label_keys[0]
-        self.mode = self.dataset.output_schema[self.label_key]
 
         self.embedding_model = EmbeddingModel(dataset, embedding_dim)
 
@@ -393,11 +402,10 @@ class Transformer(BaseModel, CheferInterpretable):
                 num_layers=num_layers,
             )
 
-        output_size = self.get_output_size()
+        output_size = self.label_processor.output_size()
         self.fc = nn.Linear(len(self.feature_keys) * embedding_dim, output_size)
 
-    @staticmethod
-    def _pool_embedding(x: torch.Tensor) -> torch.Tensor:
+    def _pool_embedding(self, x: torch.Tensor) -> torch.Tensor:
         """Pool nested embeddings to ``[batch, seq_len, hidden]`` format.
 
         Args:
@@ -412,10 +420,14 @@ class Transformer(BaseModel, CheferInterpretable):
             obtain per-event representations.
         """
 
-        if x.dim() == 4:
+        while x.dim() > 3:
             x = x.sum(dim=2)
         if x.dim() == 2:
             x = x.unsqueeze(1)
+        # Truncate to max_seq_len to prevent quadratic memory spikes from
+        # outlier-length sequences (attention is O(S^2)).
+        if x.size(1) > self.max_seq_len:
+            x = x[:, : self.max_seq_len, :]
         return x
 
     @staticmethod
@@ -497,7 +509,7 @@ class Transformer(BaseModel, CheferInterpretable):
 
             if mask is not None:
                 mask = mask.to(self.device).bool()
-                if mask.dim() == value.dim():
+                while mask.dim() > 2:
                     mask = mask.any(dim=-1)
             else:
                 mask = self._mask_from_embeddings(value).to(self.device)
@@ -509,7 +521,7 @@ class Transformer(BaseModel, CheferInterpretable):
 
         patient_emb = torch.cat(patient_emb, dim=1)
         logits = self.fc(patient_emb)
-        y_prob = self.prepare_y_prob(logits)
+        y_prob = self.label_processor.activation(logits)
 
         results = {
             "logit": logits,
@@ -518,7 +530,7 @@ class Transformer(BaseModel, CheferInterpretable):
 
         if self.label_key in kwargs:
             y_true = cast(torch.Tensor, kwargs[self.label_key]).to(self.device)
-            loss = self.get_loss_function()(logits, y_true)
+            loss = self.label_processor.loss(logits, y_true)
             results["loss"] = loss
             results["y_true"] = y_true
 
